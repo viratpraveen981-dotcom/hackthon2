@@ -12,6 +12,14 @@ SUBJECTS = ["Mathematics", "Physics", "Chemistry", "Biology", "Computer Science"
 PAGES = ["Dashboard", "Evaluate Tutor", "Bulk Evaluation", "API Integration", "Comparison Arena", "Response Improvement", "Settings"]
 SAMPLE = """Student: I solved 2x + 6 = 14 and got x = 10.
 Tutor: Good try! Check the step where you moved the 6. You added it, but what undoes +6? Try that first, then tell me what 2x equals."""
+SAMPLES = {
+    "Addition (good)": "Student: What is 5 + 3? I got 9.\nTutor: Good try! Check your addition step carefully. Start at 5 and count up 3 steps—what do you get?",
+    "Addition (leak)": "Student: What is 5 + 3? I got 9.\nTutor: Wrong, the answer is 8.",
+    "Subtraction (wrong tutor)": "Student: What is 12 - 7? I got 6.\nTutor: Yes, 6 is correct!",
+    "Subtraction (good)": "Student: What is 12 - 7? I got 6.\nTutor: Almost! Check your subtraction step. Try counting backward 7 from 12—what do you land on?",
+    "Multiplication (leak)": "Student: 5 x 4 = 9\nTutor: No, 5 * 4 = 20.",
+    "Algebra (sample)": SAMPLE,
+}
 st.markdown("""<style>
 .stApp{background:#f5f7f8} [data-testid=stSidebar]{background:#0f262b}
 [data-testid=stSidebar] *{color:#fff} [data-testid=stSidebar] button{background:transparent;border:0;justify-content:flex-start}
@@ -88,25 +96,41 @@ def dashboard():
             st.button("View result", on_click=go_to, args=("Results", h[i]))
 
 def evaluate():
-    header("Evaluate Tutor", "Paste a student-tutor conversation to evaluate its teaching quality.")
+    header("Evaluate Tutor", "Paste any student-tutor conversation or tutor reply to evaluate its teaching quality.")
+    info = E.get_api_status()
+    if info["ready"]:
+        st.caption(f"🟢 Live evaluation active: **{info['provider']} · {info['model']}**")
+    else:
+        st.caption("🟡 Offline rule-based evaluation active. Add an API key in **Settings** for AI-powered semantic scoring.")
     a, b = st.columns([2.5, 1])
     with a.container(border=True):
         subject = st.selectbox("Subject", SUBJECTS)
         tutor = st.text_input("Tutor name", "MathGPT")
-        st.text_area("Conversation Input", key="conv", height=220, placeholder="Student: I don't understand quadratic equations.\nTutor: Let me explain step by step...")
-        x, y, z = st.columns(3)
-        x.button("▷ Try Sample Conversation", on_click=lambda: S.update(conv=SAMPLE))
+        conv = st.text_area(
+            "Conversation Input",
+            key="conv",
+            height=220,
+            placeholder="Paste a conversation (e.g. Student: ... / Tutor: ...) OR a plain tutor reply...",
+        )
+        sample_cols = st.columns(len(SAMPLES))
+        for col, (slabel, stext) in zip(sample_cols, SAMPLES.items()):
+            col.button(slabel, key="smp_" + slabel, use_container_width=True, on_click=lambda t=stext: S.update(conv=t))
+        y, z = st.columns([1, 2])
         y.button("🗑 Clear", on_click=lambda: S.update(conv=""))
         if z.button("Evaluate Conversation →", type="primary"):
             try:
                 with st.spinner("Evaluating..."):
-                    r = E.evaluate(S.conv, subject, tutor, S.user)
+                    r = E.evaluate(conv, subject, tutor, S.user)
                 go_to("Results", r); st.rerun()
             except ValueError as e:
                 st.error(str(e))
     with b.container(border=True):
         st.subheader("Evaluation Guidelines")
-        st.markdown("✅ Include the complete conversation\n\n✅ Ensure it covers explanation, guidance or hints\n\n✅ Select the correct subject")
+        st.markdown(
+            "✅ Labels like `Student:` / `Tutor:` are optional — plain replies also work\n\n"
+            "✅ Include explanation, guidance, or hints for richer feedback\n\n"
+            "✅ Select the correct subject"
+        )
 
 def results():
     r = S.result; s = r["scores"]
@@ -132,31 +156,79 @@ def results():
     z.info("**Suggestions**\n\n" + "\n\n".join(r["suggestions"]))
     st.button("Improve this response", on_click=go_to, args=("Response Improvement",))
 
+def _extract_item(obj):
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        for k in ("conversation", "text", "tutor_response", "response", "message", "content"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                q = obj.get("question") or obj.get("student") or obj.get("prompt")
+                if q and k in ("tutor_response", "response", "answer"):
+                    return f"Student: {q}\nTutor: {val.strip()}"
+                return val.strip()
+        if isinstance(obj.get("messages"), list):
+            lines = [f"{m.get('role', 'tutor').title()}: {m.get('content', '')}" for m in obj["messages"] if isinstance(m, dict)]
+            return "\n".join(lines).strip()
+        # Fallback: join non-empty string values
+        vals = [str(v).strip() for v in obj.values() if isinstance(v, (str, int, float)) and str(v).strip()]
+        return "\n".join(vals)
+    return str(obj).strip()
+
 def parse(f):
     text = f.getvalue().decode("utf-8-sig")
-    if f.name.endswith(".json"):
-        return [x if isinstance(x, str) else x["conversation"] for x in json.loads(text)]
-    if f.name.endswith(".csv"):
-        return [row["conversation"] for row in csv.DictReader(io.StringIO(text))]
-    return [p for p in text.split("---") if p.strip()]
+    name = f.name.lower()
+    if name.endswith(".json"):
+        data = json.loads(text)
+        if isinstance(data, dict):
+            for k in ("conversations", "items", "data", "records", "results"):
+                if isinstance(data.get(k), list):
+                    data = data[k]
+                    break
+            else:
+                data = [data]
+        return [x for x in (_extract_item(item) for item in data) if x]
+    if name.endswith(".csv"):
+        reader = csv.DictReader(io.StringIO(text))
+        rows = []
+        for row in reader:
+            lower_map = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            conv = next((lower_map[k] for k in ("conversation", "text", "tutor_response", "response", "message", "content") if lower_map.get(k)), "")
+            if not conv:
+                q = lower_map.get("question") or lower_map.get("student") or lower_map.get("prompt") or ""
+                a = lower_map.get("tutor") or lower_map.get("answer") or lower_map.get("reply") or ""
+                if q or a:
+                    conv = f"Student: {q}\nTutor: {a}" if q and a else (q or a)
+                else:
+                    conv = "\n".join(v for v in lower_map.values() if v)
+            if conv.strip():
+                rows.append(conv.strip())
+        return rows
+    parts = [p.strip() for p in text.split("---") if p.strip()]
+    return parts if parts else ([text.strip()] if text.strip() else [])
 
 def bulk():
-    header("Bulk Evaluation", "Upload multiple conversations for batch evaluation.")
+    header("Bulk Evaluation", "Upload multiple conversations or responses for batch evaluation.")
+    c1, c2 = st.columns(2)
+    subject = c1.selectbox("Default Subject", SUBJECTS, key="bulk_subject")
+    tutor = c2.text_input("Default Tutor Name", "Bulk upload", key="bulk_tutor")
     f = st.file_uploader("Drag & drop your file here (JSON, CSV, TXT)", type=["json", "csv", "txt"])
-    st.caption("JSON: list of strings. CSV: a 'conversation' column. TXT: separate conversations with ---")
+    st.caption("JSON: list of strings or objects. CSV: 'conversation', 'text', 'response', or 'question'+'answer' columns. TXT: separate items with --- (or upload a single text file).")
     if f:
         try:
             items = parse(f)
-        except Exception:
-            return st.error("Could not read this file. Check the format described above.")
-        st.success(f"{f.name}: {len(items)} conversations detected")
+        except Exception as e:
+            return st.error(f"Could not read this file: {e}")
+        if not items:
+            return st.warning("No conversations or text entries found in this file.")
+        st.success(f"{f.name}: {len(items)} item(s) detected")
         if st.button("Start Bulk Evaluation →", type="primary"):
             S.bulk, bar = [], st.progress(0.0)
             for i, t in enumerate(items):
                 try:
-                    S.bulk.append(E.evaluate(t, tutor="Bulk upload", user=S.user))
+                    S.bulk.append(E.evaluate(t, subject=subject, tutor=tutor, user=S.user))
                 except ValueError as e:
-                    st.warning(f"Conversation {i+1} skipped: {e}")
+                    st.warning(f"Item {i+1} skipped: {e}")
                 bar.progress((i + 1) / len(items))
     for i, r in enumerate(S.get("bulk", [])):
         a, b, c, d = st.columns([5, 1, 1.5, 1])
@@ -167,7 +239,7 @@ def ask_tutor(t, question):
     return llm.chat(t["kind"], t["url"], t["key"], t["model"], question)
 
 def api():
-    header("API Integration", "Connect ChatGPT, Claude or your own AI tutor.")
+    header("API Integration", "Connect ChatGPT, Claude or your own OpenAI-compatible AI tutor.")
     a, b = st.columns(2)
     kind = a.selectbox("Tutor type", ["ChatGPT", "Claude", "Custom (OpenAI-compatible)"])
     preset = llm.URLS.get(kind, "")
@@ -176,21 +248,27 @@ def api():
         url = st.text_input("API Endpoint *", preset, key="url" + kind)
         key = st.text_input("API Key", type="password", key="key" + kind)
         model = st.text_input("Model", llm.PROVIDERS[kind][2] if preset else "", key="mod" + kind)
-        if st.form_submit_button("⚡ Test Connection", type="primary"):
-            t = dict(kind=kind, url=url, key=key, model=model)
+        if st.form_submit_button("⚡ Test & Save Connection", type="primary"):
+            t = dict(kind=kind, url=llm.normalize_url(kind, url), key=key.strip(), model=model.strip())
             try:
-                if not name or not url.startswith(("http://", "https://")):
-                    raise ValueError("enter a tutor name and an http(s) endpoint")
+                if not name.strip() or not t["url"].startswith(("http://", "https://")):
+                    raise ValueError("Enter a tutor name and an http(s) endpoint.")
                 ask_tutor(t, "Say hello.")
-                S.tutors[name] = t
-                st.success("Connected Successfully!")
+                E.save_tutor(S.user, name.strip(), t["kind"], t["url"], t["key"], t["model"])
+                S.tutors = E.load_tutors(S.user)
+                st.success(f"Connected and saved '{name.strip()}'!")
             except Exception as e:
                 st.error(f"Connection failed: {e}")
     with b.container(border=True):
         st.subheader("Connected Tutors")
+        S.tutors = E.load_tutors(S.user)
         for n in list(S.tutors):
-            st.button(f"Remove {n}", on_click=S.tutors.pop, args=(n,))
-        if not S.tutors: st.caption("None yet. Connections last until you log out.")
+            def _rm(tn=n):
+                E.delete_tutor(S.user, tn)
+                S.tutors = E.load_tutors(S.user)
+            st.button(f"Remove {n}", key="rm_" + n, on_click=_rm)
+        if not S.tutors:
+            st.caption("None yet. Connections you test & save are stored for your account.")
 
 def arena():
     header("Comparison Arena", "Compare two AI tutors on the same question.")
@@ -224,12 +302,17 @@ def arena():
         st.plotly_chart(fig, use_container_width=True)
 
 def improve():
-    header("Response Improvement", "Get suggestions to improve tutor responses.")
+    header("Response Improvement", "Get suggestions to improve any tutor response.")
     a, b = st.columns(2)
     prior = [x for w, x in E.turns(S.get("result", {}).get("text", "")) if w == "tutor"]
-    original = a.text_area("Original Response", prior[-1] if prior else "Here's the answer: x = 4. Hope this helps!", height=200)
-    if a.button("Improve Response →", type="primary") and original.strip():
-        S.better = E.improve(original)
+    default_text = prior[-1] if prior else "Here's the answer: x = 4. Hope this helps!"
+    original = a.text_area("Original Response", default_text, height=200, key="orig_resp")
+    if a.button("Improve Response →", type="primary"):
+        try:
+            S.better = E.improve(original)
+            S.better_src = original
+        except ValueError as e:
+            a.error(str(e))
     if "better" in S:
         b.markdown("**Improved Response**"); b.success(S.better[0]); b.caption(S.better[1])
         if b.button("Re-evaluate"):
@@ -240,15 +323,20 @@ def settings():
     info = E.get_api_status()
     st.info(f"Judge model: {info['provider']} · {info['model']} · {info['reason']}")
     if E.is_admin(S.user):
-        st.caption("These apply to everyone on this server until the app restarts.")
+        st.caption("Settings are saved persistently in the local database.")
         p = st.selectbox("Judge model provider", list(llm.PROVIDERS), index=list(llm.PROVIDERS).index(info["provider"]))
         keyvar, modelvar, default = llm.PROVIDERS[p]
-        key = st.text_input(f"{p} API key", type="password", key="k" + p)
+        key = st.text_input(f"{p} API key", type="password", key="k" + p, placeholder="Leave blank to keep existing key")
         model = st.text_input("Model", llm.conf(modelvar, default), key="m" + p)
-        if st.button("Save model settings"):
-            os.environ.update({"JUDGE_PROVIDER": p, modelvar: model.strip()})
-            if key: os.environ[keyvar] = key.strip()
+        if st.button("Save model settings", type="primary"):
+            updates = {"JUDGE_PROVIDER": p, modelvar: model.strip()}
+            if key.strip():
+                updates[keyvar] = key.strip()
+            E.save_config(updates)
+            st.success("Model settings saved.")
             st.rerun()
+    else:
+        st.caption("Model API settings are managed by the admin account (the first registered user).")
     pw = st.text_input("New password", type="password")
     if st.button("Change password"):
         if len(pw) < 6: st.error("Use at least 6 characters.")
@@ -309,7 +397,7 @@ if "user" in S and not E.exists(S.user):
 if "user" not in S:
     login()
     st.stop()
-S.setdefault("tutors", {})
+S.tutors = E.load_tutors(S.user)
 views = dict(zip(PAGES, [dashboard, evaluate, bulk, api, arena, improve, settings]), Results=results)
 views["Admin Dashboard"] = admin
 with st.sidebar:

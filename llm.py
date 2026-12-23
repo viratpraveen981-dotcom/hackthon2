@@ -4,7 +4,7 @@ import gemini_client as G
 
 PROVIDERS = {  # name: (key variable, model variable, default model)
     "Gemini": ("GEMINI_API_KEY", "GEMINI_MODEL", G.DEFAULT_MODEL),
-    "ChatGPT": ("OPENAI_API_KEY", "OPENAI_MODEL", "gpt-6.2-sol"),
+    "ChatGPT": ("OPENAI_API_KEY", "OPENAI_MODEL", "gpt-4o-mini"),
     "Claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "claude-sonnet-5-6"),
 }
 URLS = {"ChatGPT": "https://api.openai.com/v1/chat/completions", "Claude": "https://api.anthropic.com/v1/messages"}
@@ -18,6 +18,14 @@ def conf(name, default=""):
     except Exception:
         return default
 
+def normalize_url(provider, url):
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return u
+    if provider != "Claude" and u.endswith("/v1"):
+        u += "/chat/completions"
+    return u
+
 def post(url, headers, body):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", **headers})
     try:
@@ -25,17 +33,30 @@ def post(url, headers, body):
             return json.load(res)
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='ignore')[:200]}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Could not reach endpoint: {e.reason}")
+    except json.JSONDecodeError:
+        raise RuntimeError("Endpoint returned non-JSON data. Check the API URL.")
 
 def chat(provider, url, key, model, user, system=""):
+    url = normalize_url(provider, url)
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("API Endpoint must start with http:// or https://")
+    if not (model or "").strip():
+        raise ValueError("Model name is required.")
     msgs = [{"role": "user", "content": user}]
     if provider == "Claude":
-        body = {"model": model, "max_tokens": 2000, "messages": msgs}
+        body = {"model": model.strip(), "max_tokens": 2000, "messages": msgs}
         if system: body["system"] = system
         d = post(url, {"x-api-key": key, "anthropic-version": "2023-06-01"}, body)
-        return "".join(b.get("text", "") for b in d["content"])
+        return "".join(b.get("text", "") for b in d.get("content", []))
     if system: msgs.insert(0, {"role": "system", "content": system})
-    d = post(url, {"Authorization": f"Bearer {key}"}, {"model": model, "messages": msgs})
-    return d["choices"][0]["message"]["content"]
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    d = post(url, headers, {"model": model.strip(), "messages": msgs})
+    try:
+        return d["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("Unexpected response format from endpoint (expected OpenAI chat completions JSON).")
 
 def get_api_status():
     p = conf("JUDGE_PROVIDER", "Gemini")
